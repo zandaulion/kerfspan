@@ -53,6 +53,8 @@ export function suggestBridges(mask, config) {
       barAngleDeg: config.strategy.barAngleDeg,
       slatPitchMm: config.strategy.slatPitchMm,
       maximumUnsupportedSpanMm: maximumSpanMm,
+      minimumWebMm: config.minimumWebMm,
+      slatPattern: config.strategy.slatPattern,
       organicVariation: config.strategy.organicVariation,
       detailAt: config.strategy.detailAt,
       featureAt: config.strategy.featureAt,
@@ -181,10 +183,10 @@ export function suggestKerfAwareBridges(mask, config) {
   }
 
   const maximumSpanMm = config.strategy?.maximumUnsupportedSpanMm;
-  if (bridges.length < maximumBridges &&
-      config.strategy?.kind === "lamele" && Number.isFinite(maximumSpanMm)) {
+  let slatSpanCoverage = null;
+  if (config.strategy?.kind === "lamele" && Number.isFinite(maximumSpanMm)) {
     const remaining = maximumBridges - bridges.length;
-    const stabilizers = suggestSlatStabilizers(postKerfMask, {
+    const slatConfig = {
       sheet: config.sheet,
       anchorMask: planningAnchor,
       widthMm: Math.max(
@@ -194,11 +196,16 @@ export function suggestKerfAwareBridges(mask, config) {
       barAngleDeg: config.strategy.barAngleDeg,
       slatPitchMm: config.strategy.slatPitchMm,
       maximumUnsupportedSpanMm: maximumSpanMm,
+      minimumWebMm,
+      slatPattern: config.strategy.slatPattern,
+      maximumBridges: Math.min(10_000, remaining),
       organicVariation: config.strategy.organicVariation,
       detailAt: config.strategy.detailAt,
       featureAt: config.strategy.featureAt,
       idOffset: bridges.length,
-    }).slice(0, remaining).map((bridge, index) => ({
+    };
+    const slatPlan = planSlatStabilizers(postKerfMask, slatConfig);
+    const stabilizers = slatPlan.bridges.map((bridge, index) => ({
       ...bridge,
       id: `stabilizer-${index + 1}`,
     }));
@@ -211,6 +218,9 @@ export function suggestKerfAwareBridges(mask, config) {
         anchorBoundary: config.anchorBoundary,
       }).componentCount;
     }
+    slatSpanCoverage = analyzeSlatSpanCoverage(postKerfMask, {
+      ...slatConfig, slatPattern: slatPlan.grid, slatGridSource: slatPlan.coverage.gridSource,
+    });
   }
 
   return {
@@ -219,8 +229,9 @@ export function suggestKerfAwareBridges(mask, config) {
     initialComponentCount,
     finalComponentCount: componentCount,
     passes,
-    complete: componentCount === 1,
-    capped: bridges.length >= maximumBridges && componentCount > 1,
+    slatSpanCoverage,
+    complete: componentCount === 1 && (!slatSpanCoverage || slatSpanCoverage.complete),
+    capped: bridges.length >= maximumBridges && (componentCount > 1 || (slatSpanCoverage && !slatSpanCoverage.complete)),
   };
 }
 
@@ -237,6 +248,71 @@ export function suggestKerfAwareBridges(mask, config) {
  * material, thickness, mounting and cutting sequence remain external inputs.
  */
 export function suggestSlatStabilizers(mask, config) {
+  return planSlatStabilizers(mask, config).bridges;
+}
+
+export function planSlatStabilizers(mask, config) {
+  assertSlatConfiguration(mask, config);
+  const limit = config.maximumBridges ?? 10_000;
+  if (!Number.isInteger(limit) || limit < 0 || limit > 10_000) {
+    throw new RangeError('maximumBridges must be an integer between 0 and 10000');
+  }
+  const radians = config.barAngleDeg * Math.PI / 180;
+  const along = { x: Math.cos(radians), y: Math.sin(radians) };
+  const across = { x: -along.y, y: along.x };
+  const pixel = pixelSizeMm(mask, config.sheet);
+  const step = Math.max(0.1, Math.min(pixel.x, pixel.y) * 0.55);
+  const planningConfig = { ...config,
+    slatPattern: config.slatPattern ?? slatSpanGrid(mask, config, along, across, pixel, step),
+    slatGridSource: config.slatPattern ? 'generator' : 'sampled' };
+  const before = analyzeSlatSpanCoverage(mask, planningConfig);
+  const bridges = before.complete ? [] : initialSlatStabilizers(mask, config).slice(0, limit);
+  let working = applyCapsuleBridges(mask, bridges, config.sheet);
+  let coverage = analyzeSlatSpanCoverage(working, planningConfig);
+  const clearance = slatEndClearanceMm(config);
+  for (let pass = 0; pass < 12 && coverage.verified && !coverage.complete && bridges.length < limit; pass += 1) {
+    const additions = [];
+    for (const span of coverage.unresolvedSpans) {
+      if (bridges.length + additions.length >= limit) break;
+      const usableTarget = Math.max(step, config.maximumUnsupportedSpanMm - step * 4);
+      const nominal = span.minimumAlongMm +
+        (span.maximumAlongMm - span.minimumAlongMm) / Math.ceil(span.spanMm / usableTarget);
+      const travel = Math.min(config.maximumUnsupportedSpanMm * 0.2, config.slatPitchMm * 2.25);
+      const minimum = span.minimumAlongMm + clearance + step;
+      const maximum = Math.min(span.maximumAlongMm - clearance - step, span.minimumAlongMm + usableTarget);
+      const positions = [-1, -0.75, -0.5, -0.25, 0, 0.25, 0.5, 0.75, 1]
+        .map((fraction) => Math.max(minimum, Math.min(maximum, nominal + fraction * travel)));
+      const candidates = [];
+      for (const station of new Set(positions)) {
+        if (maximum < minimum) continue;
+        const gaps = crossSectionGaps(working, config.sheet, along, across, station,
+          span.acrossMm - config.slatPitchMm * 1.2, span.acrossMm + config.slatPitchMm * 1.2,
+          step, config.slatPitchMm * 1.35);
+        for (const gap of gaps) {
+          if (![gap.start, gap.end].some((point) => Math.abs(projectedPoint(point, across) - span.acrossMm) < config.slatPitchMm * 0.3)) continue;
+          if (!slatAttachmentClearance(gap, working, config.sheet, pixel, along, clearance)) continue;
+          if (additions.some((bridge) => Math.hypot((bridge.start.x + bridge.end.x - gap.start.x - gap.end.x) / 2,
+            (bridge.start.y + bridge.end.y - gap.start.y - gap.end.y) / 2) < config.widthMm * 2)) continue;
+          candidates.push({ gap, station, score: bridgeVisualPenalty(gap, config.detailAt, config.featureAt) +
+            Math.abs(station - nominal) / Math.max(travel, step) * 0.25 });
+        }
+      }
+      candidates.sort((first, second) => first.score - second.score || first.station - second.station);
+      if (candidates[0]) {
+        const bridge = slatStabilizerRecord(candidates[0].gap, config, along, nominal,
+          bridges.length + additions.length + (config.idOffset ?? 0) + 1);
+        additions.push({ ...bridge, spanCorrection: true });
+      }
+    }
+    if (!additions.length) break;
+    bridges.push(...additions);
+    working = applyCapsuleBridges(working, additions, config.sheet);
+    coverage = analyzeSlatSpanCoverage(working, planningConfig);
+  }
+  return { bridges, coverage, grid: planningConfig.slatPattern, capped: bridges.length >= limit && !coverage.complete };
+}
+
+function assertSlatConfiguration(mask, config) {
   assertMask(mask);
   if (!config || typeof config !== "object") throw new TypeError("Slat stabilizer configuration is required");
   assertSheet(config.sheet);
@@ -255,7 +331,10 @@ export function suggestSlatStabilizers(mask, config) {
   if (config.featureAt != null && typeof config.featureAt !== "function") {
     throw new TypeError("featureAt must be a function");
   }
+}
 
+function initialSlatStabilizers(mask, config) {
+  const organicVariation = config.organicVariation ?? 0.7;
   const radians = config.barAngleDeg * Math.PI / 180;
   const along = { x: Math.cos(radians), y: Math.sin(radians) };
   const across = { x: -along.y, y: along.x };
@@ -295,10 +374,7 @@ export function suggestSlatStabilizers(mask, config) {
   // Overall artwork bounds do not describe the tips of individual slats.
   // Reserve room along each attachment so a rung braces the slat interior
   // instead of creating a tiny cut-out at a tapered or shortened end.
-  const endClearanceMm = Math.min(
-    Math.max(config.widthMm * 2, config.slatPitchMm * 0.5),
-    config.maximumUnsupportedSpanMm * 0.25,
-  );
+  const endClearanceMm = slatEndClearanceMm(config);
   const hasEndClearance = (gap) => slatAttachmentClearance(
     gap, mask, config.sheet, pixel, along, endClearanceMm,
   );
@@ -368,47 +444,196 @@ export function suggestSlatStabilizers(mask, config) {
         config.featureAt,
         hasEndClearance,
       );
-      const visualMetrics = bridgeVisualMetrics(organicGap, config.detailAt, config.featureAt);
-      const actualStation = projectedMidpoint(organicGap, along);
-      const actualAngle = Math.atan2(
-        organicGap.end.y - organicGap.start.y,
-        organicGap.end.x - organicGap.start.x,
-      ) * 180 / Math.PI;
       const index = bridges.length + (config.idOffset ?? 0) + 1;
-      bridges.push({
-        id: `auto-stabilizer-${index}`,
-        type: "capsule",
-        enabled: true,
-        units: "mm",
-        start: organicGap.start,
-        end: organicGap.end,
-        width: config.widthMm,
-        lengthMm: roundMetric(organicGap.lengthMm),
-        addedAreaMm2: roundMetric(organicGap.lengthMm * config.widthMm),
-        aestheticScore: roundMetric(organicGap.lengthMm * config.widthMm * (1 + visualMetrics.scorePenalty)),
-        angleErrorDeg: roundMetric(angleDistance180(actualAngle, config.barAngleDeg + 90)),
-        detailPenalty: roundMetric(visualMetrics.detailPenalty),
-        visibilityPenalty: roundMetric(visualMetrics.visibilityPenalty),
-        featureAlignmentPenalty: roundMetric(visualMetrics.featureAlignmentPenalty),
-        portraitPenalty: roundMetric(visualMetrics.portraitPenalty),
-        strategy: "lamele",
-        role: "stabilizer",
-        stabilizer: true,
-        stationMm: roundMetric(actualStation),
-        nominalStationMm: roundMetric(nominal),
-        organicOffsetMm: roundMetric(actualStation - nominal),
-        organicSkewMm: roundMetric(organicGap.organicSkewMm ?? 0),
-        organicVariation,
-        followsFeatures: Boolean(config.featureAt),
-        targetSpanMm: config.maximumUnsupportedSpanMm,
-        redundant: false,
-        fallback: false,
-        rank: index,
-        source: "automatic",
-      });
+      bridges.push(slatStabilizerRecord(organicGap, config, along, nominal, index));
     }
   }
   return bridges;
+}
+
+function slatEndClearanceMm(config) {
+  return Math.min(Math.max(config.widthMm * 2, config.slatPitchMm * 0.5), config.maximumUnsupportedSpanMm * 0.25);
+}
+
+function slatStabilizerRecord(gap, config, along, nominal, index) {
+  const visualMetrics = bridgeVisualMetrics(gap, config.detailAt, config.featureAt);
+  const actualStation = projectedMidpoint(gap, along);
+  const actualAngle = Math.atan2(gap.end.y - gap.start.y, gap.end.x - gap.start.x) * 180 / Math.PI;
+  return {
+    id: `auto-stabilizer-${index}`,
+    type: "capsule",
+    enabled: true,
+    units: "mm",
+    start: gap.start,
+    end: gap.end,
+    width: config.widthMm,
+    lengthMm: roundMetric(gap.lengthMm),
+    addedAreaMm2: roundMetric(gap.lengthMm * config.widthMm),
+    aestheticScore: roundMetric(gap.lengthMm * config.widthMm * (1 + visualMetrics.scorePenalty)),
+    angleErrorDeg: roundMetric(angleDistance180(actualAngle, config.barAngleDeg + 90)),
+    detailPenalty: roundMetric(visualMetrics.detailPenalty),
+    visibilityPenalty: roundMetric(visualMetrics.visibilityPenalty),
+    featureAlignmentPenalty: roundMetric(visualMetrics.featureAlignmentPenalty),
+    portraitPenalty: roundMetric(visualMetrics.portraitPenalty),
+    strategy: "lamele",
+    role: "stabilizer",
+    stabilizer: true,
+    stationMm: roundMetric(actualStation),
+    nominalStationMm: roundMetric(nominal),
+    organicOffsetMm: roundMetric(actualStation - nominal),
+    organicSkewMm: roundMetric(gap.organicSkewMm ?? 0),
+    organicVariation: config.organicVariation ?? 0.7,
+    followsFeatures: Boolean(config.featureAt),
+    targetSpanMm: config.maximumUnsupportedSpanMm,
+    redundant: false,
+    fallback: false,
+    rank: index,
+    source: "automatic",
+  };
+}
+
+/** Measure each slat between actual frame/metal connections and cross-ties. */
+export function analyzeSlatSpanCoverage(mask, config) {
+  assertMask(mask);
+  assertSheet(config.sheet);
+  if (config.anchorMask) assertSameSize(mask, config.anchorMask);
+  if (!Number.isFinite(config.barAngleDeg)) throw new RangeError('barAngleDeg must be finite');
+  positiveFinite(config.maximumUnsupportedSpanMm, 'maximumUnsupportedSpanMm');
+  positiveFinite(config.slatPitchMm, 'slatPitchMm');
+  const angle = config.barAngleDeg * Math.PI / 180;
+  const along = { x: Math.cos(angle), y: Math.sin(angle) };
+  const across = { x: -along.y, y: along.x };
+  const pixel = pixelSizeMm(mask, config.sheet);
+  const step = Math.max(0.1, Math.min(pixel.x, pixel.y) * 0.55);
+  const grid = slatSpanGrid(mask, config, along, across, pixel, step);
+  const result = { verified: Boolean(grid), complete: false, slatCount: 0, maximumSpanMm: 0,
+    targetSpanMm: config.maximumUnsupportedSpanMm, samplingStepMm: step,
+    gridSource: config.slatGridSource ?? (config.slatPattern ? 'generator' : 'sampled'), unresolvedSpans: [] };
+  if (!grid) {
+    result.verified = mask.data.every((value) => value === 1);
+    result.complete = result.verified;
+    return result;
+  }
+  const origin = projectedPoint(grid.origin, across);
+  const at = (station, offset, data = mask.data) => {
+    const x = along.x * station + across.x * offset;
+    const y = along.y * station + across.y * offset;
+    if (x < 0 || y < 0 || x >= config.sheet.widthMm || y >= config.sheet.heightMm) return 0;
+    return data[Math.floor(y / pixel.y) * mask.width + Math.floor(x / pixel.x)];
+  };
+  const crossContact = (station, first, last) => {
+    const middle = (first + last) / 2;
+    const mx = along.x * station + across.x * middle;
+    const my = along.y * station + across.y * middle;
+    if (mx >= 0 && my >= 0 && mx < config.sheet.widthMm && my < config.sheet.heightMm && !at(station, middle)) return false;
+    let anchored = false;
+    const steps = Math.max(1, Math.ceil(Math.abs(last - first) / step));
+    for (let index = 0; index <= steps; index += 1) {
+      const offset = first + (last - first) * index / steps;
+      const x = along.x * station + across.x * offset;
+      const y = along.y * station + across.y * offset;
+      if (x < 0 || y < 0 || x >= config.sheet.widthMm || y >= config.sheet.heightMm) return anchored;
+      if (!at(station, offset)) return false;
+      anchored ||= Boolean(config.anchorMask && at(station, offset, config.anchorMask.data));
+    }
+    return true;
+  };
+  for (let bar = 0; bar < grid.count; bar += 1) {
+    const offset = origin + bar * config.slatPitchMm;
+    const interval = slatLineInterval(offset, along, across, config.sheet);
+    if (!interval) continue;
+    const count = Math.max(1, Math.ceil((interval.maximum - interval.minimum) / step));
+    const spacing = (interval.maximum - interval.minimum) / count;
+    const present = new Uint8Array(count);
+    const contact = new Uint8Array(count);
+    let hasCut = false;
+    for (let index = 0; index < count; index += 1) {
+      const station = interval.minimum + (index + 0.5) * spacing;
+      if (!at(station, offset)) continue;
+      present[index] = 1;
+      hasCut ||= !at(station, offset - config.slatPitchMm / 2) || !at(station, offset + config.slatPitchMm / 2);
+      contact[index] = crossContact(station, offset, offset - config.slatPitchMm) ||
+        crossContact(station, offset, offset + config.slatPitchMm) ? 1 : 0;
+    }
+    if (!hasCut) continue;
+    result.slatCount += 1;
+    const contactRuns = [];
+    const contactIds = new Int32Array(count).fill(-1);
+    const minimumContact = config.minimumWebMm ?? Math.min(config.widthMm ?? 1, Math.max(pixel.x, pixel.y));
+    for (let start = 0; start < count;) {
+      if (!contact[start]) { start += 1; continue; }
+      let end = start + 1;
+      while (end < count && contact[end]) end += 1;
+      if ((end - start + 1) * spacing >= minimumContact) {
+        const id = contactRuns.length;
+        contactRuns.push({ start, end });
+        contactIds.fill(id, start, end);
+      } else contact.fill(0, start, end);
+      start = end;
+    }
+    const supportReference = (index, fallback, edge) => {
+      if (index < 0 || index >= count || contactIds[index] < 0) return fallback;
+      const run = contactRuns[contactIds[index]];
+      const position = (run.end - run.start) * spacing <= (config.widthMm ?? minimumContact) * 3
+        ? (run.start + run.end) / 2 : edge === 'end' ? run.end : run.start;
+      return interval.minimum + position * spacing;
+    };
+    for (let start = 0; start < count;) {
+      if (!present[start] || contact[start]) { start += 1; continue; }
+      let end = start + 1;
+      while (end < count && present[end] && !contact[end]) end += 1;
+      const low = supportReference(start - 1, interval.minimum + start * spacing, 'end');
+      const high = supportReference(end, interval.minimum + end * spacing, 'start');
+      const spanMm = high - low;
+      result.maximumSpanMm = Math.max(result.maximumSpanMm, spanMm);
+      if (spanMm > config.maximumUnsupportedSpanMm + 1e-9) {
+        result.unresolvedSpans.push({ barIndex: bar, acrossMm: offset,
+          minimumAlongMm: low, maximumAlongMm: high, spanMm });
+      }
+      start = end;
+    }
+  }
+  result.unresolvedSpans.sort((first, second) => second.spanMm - first.spanMm || first.acrossMm - second.acrossMm);
+  result.complete = result.unresolvedSpans.length === 0;
+  return result;
+}
+
+function slatLineInterval(offset, along, across, sheet) {
+  const origin = { x: across.x * offset, y: across.y * offset };
+  let minimum = -Infinity; let maximum = Infinity;
+  for (const [axis, extent] of [['x', sheet.widthMm], ['y', sheet.heightMm]]) {
+    if (Math.abs(along[axis]) < 1e-9) {
+      if (origin[axis] < 0 || origin[axis] >= extent) return null;
+    } else {
+      const first = -origin[axis] / along[axis]; const last = (extent - origin[axis]) / along[axis];
+      minimum = Math.max(minimum, Math.min(first, last)); maximum = Math.min(maximum, Math.max(first, last));
+    }
+  }
+  return maximum > minimum ? { minimum, maximum } : null;
+}
+
+function slatSpanGrid(mask, config, along, across, pixel, step) {
+  const pattern = config.slatPattern;
+  if (pattern?.origin && Number.isFinite(pattern.origin.x) && Number.isFinite(pattern.origin.y) &&
+      Number.isInteger(pattern.count) && pattern.count > 0 && pattern.count <= 100_000) return pattern;
+  const extent = orientedMaterialExtent(mask, config.anchorMask, pixel, along, across);
+  if (!extent) return null;
+  let sine = 0; let cosine = 0; let samples = 0;
+  for (let station = 1; station < 17; station += 1) {
+    const gaps = crossSectionGaps(mask, config.sheet, along, across,
+      extent.minimumAlong + (extent.maximumAlong - extent.minimumAlong) * station / 17,
+      extent.minimumAcross, extent.maximumAcross, step, config.slatPitchMm * 1.35);
+    for (const gap of gaps) for (const [point, bounded] of [[gap.start, gap.startBounded], [gap.end, gap.endBounded]]) {
+      if (!bounded) continue;
+      const phase = projectedPoint(point, across) / config.slatPitchMm * Math.PI * 2;
+      sine += Math.sin(phase); cosine += Math.cos(phase); samples += 1;
+    }
+  }
+  if (!samples || Math.hypot(sine, cosine) / samples < 0.6) return null;
+  const phase = Math.atan2(sine, cosine) / (Math.PI * 2) * config.slatPitchMm;
+  const first = phase + Math.floor((extent.minimumAcross - phase) / config.slatPitchMm) * config.slatPitchMm;
+  return { origin: { x: across.x * first, y: across.y * first },
+    count: Math.ceil((extent.maximumAcross - first) / config.slatPitchMm) + 1 };
 }
 
 function skewOrganicGap(gap, mask, sheet, pixel, along, across, stationIndex,
@@ -592,7 +817,11 @@ function crossSectionGaps(mask, sheet, along, across, alongPosition,
       if (opening && lastRetained) {
         const lengthMm = Math.hypot(center.x - lastRetained.x, center.y - lastRetained.y);
         if (lengthMm > Math.min(pixel.x, pixel.y) * 0.5 && lengthMm <= maximumGapMm) {
-          gaps.push({ start: lastRetained, end: center, lengthMm, cluster });
+          const first = slatInteriorAttachment(lastRetained, -1, across, mask, sheet, pixel, sampleStepMm, maximumGapMm);
+          const second = slatInteriorAttachment(center, 1, across, mask, sheet, pixel, sampleStepMm, maximumGapMm);
+          gaps.push({ start: first.point, end: second.point,
+            lengthMm: Math.hypot(second.point.x - first.point.x, second.point.y - first.point.y), cluster,
+            startBounded: first.bounded, endBounded: second.bounded });
         } else if (lengthMm > maximumGapMm) {
           cluster += 1;
         }
@@ -604,6 +833,23 @@ function crossSectionGaps(mask, sheet, along, across, alongPosition,
     }
   }
   return gaps;
+}
+
+function slatInteriorAttachment(edge, direction, across, mask, sheet, pixel, stepMm, maximumMm) {
+  let last = edge;
+  let bounded = false;
+  for (let distance = stepMm; distance <= maximumMm; distance += stepMm) {
+    const x = edge.x + across.x * direction * distance;
+    const y = edge.y + across.y * direction * distance;
+    if (x < 0 || y < 0 || x >= sheet.widthMm || y >= sheet.heightMm ||
+        mask.data[Math.floor(y / pixel.y) * mask.width + Math.floor(x / pixel.x)] !== 1) {
+      bounded = true;
+      break;
+    }
+    last = { x: (Math.floor(x / pixel.x) + 0.5) * pixel.x,
+      y: (Math.floor(y / pixel.y) + 0.5) * pixel.y };
+  }
+  return { point: { x: (edge.x + last.x) / 2, y: (edge.y + last.y) / 2 }, bounded };
 }
 
 function staggeredGaps(gaps, parity) {

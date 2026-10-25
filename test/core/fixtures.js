@@ -1,5 +1,47 @@
 import { RETAINED, createMask } from "../../web/core/mask.js";
+import { createRectangularFrameMask } from "../../web/core/frame.js";
 import { placeSlatHighlights } from "../../web/core/slat-highlights.js";
+
+/** Synthetic diagonal bars meeting solid letterbox material on an 800 mm sheet. */
+export function diagonalSlatSpanFixture({ angleDeg = -55, varyingWidth = false } = {}) {
+  const sheet = { widthMm: 800, heightMm: 800 };
+  const mask = createMask(1600, 1600);
+  const bounds = { left: 30, top: 150, right: 770, bottom: 650 };
+  const angle = angleDeg * Math.PI / 180;
+  const along = { x: Math.cos(angle), y: Math.sin(angle) };
+  const across = { x: -along.y, y: along.x };
+  const pitchMm = 14;
+  const corners = [[0, 0], [800, 0], [800, 800], [0, 800]];
+  const offsets = corners.map(([x, y]) => x * across.x + y * across.y);
+  const first = Math.floor(Math.min(...offsets) / pitchMm) * pitchMm;
+  const pattern = { origin: { x: across.x * first, y: across.y * first },
+    pitchMm, count: Math.ceil((Math.max(...offsets) - first) / pitchMm) + 1 };
+  for (let y = 0; y < mask.height; y += 1) for (let x = 0; x < mask.width; x += 1) {
+    const px = (x + 0.5) / 2; const py = (y + 0.5) / 2;
+    const offset = px * across.x + py * across.y;
+    const inArtwork = px >= bounds.left && px < bounds.right && py >= bounds.top && py < bounds.bottom;
+    const width = 5 + (varyingWidth ? 2 * (0.5 + 0.5 * Math.sin(py / 40)) : 0);
+    mask.data[y * mask.width + x] = !inArtwork || Math.abs(offset - Math.round(offset / pitchMm) * pitchMm) <= width / 2 ? 1 : 0;
+  }
+  // Independent analytic line/rectangle intersections for testing coverage.
+  const segments = [];
+  for (let bar = 0; bar < pattern.count; bar += 1) {
+    const offset = first + bar * pitchMm;
+    const center = { x: across.x * offset, y: across.y * offset };
+    let minimum = -Infinity; let maximum = Infinity;
+    for (const [axis, low, high] of [['x', bounds.left, bounds.right], ['y', bounds.top, bounds.bottom]]) {
+      const firstHit = (low - center[axis]) / along[axis];
+      const lastHit = (high - center[axis]) / along[axis];
+      minimum = Math.max(minimum, Math.min(firstHit, lastHit));
+      maximum = Math.min(maximum, Math.max(firstHit, lastHit));
+    }
+    if (maximum > minimum) segments.push({ acrossMm: offset, minimumAlongMm: minimum, maximumAlongMm: maximum });
+  }
+  const anchorMask = createRectangularFrameMask(mask.width, mask.height, { thicknessMm: 30 }, sheet);
+  const config = { sheet, anchorMask, widthMm: 6, minimumWebMm: 3, barAngleDeg: angleDeg,
+    slatPitchMm: pitchMm, slatPattern: pattern, maximumUnsupportedSpanMm: 250, organicVariation: 0.75 };
+  return { mask, sheet, anchorMask, config, along, across, segments };
+}
 
 /** A synthetic tone pattern with narrow light bars and narrow dark slots. */
 export function unsafeSlatFixture(angleDeg = -55) {

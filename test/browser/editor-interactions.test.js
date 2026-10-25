@@ -360,6 +360,64 @@ function repairHighlightProject() {
   return JSON.stringify(project);
 }
 
+test('Slats span coverage blocks cutting export until the proposed interior ties are accepted and checked', async () => {
+  const project = JSON.parse(syntheticProject());
+  const mask = createMask(320, 240);
+  for (let y = 0; y < mask.height; y += 1) for (let x = 0; x < mask.width; x += 1) {
+    const across = (x + 0.5) / 2 - 6;
+    mask.data[y * mask.width + x] = Math.abs(across - Math.round(across / 12) * 12) <= 2.5 ? 1 : 0;
+  }
+  project.sheet = { widthMm: 160, heightMm: 120 };
+  project.frame = { enabled: true, thicknessMm: 6, insetMm: 0,
+    sides: { top: true, right: true, bottom: true, left: true } };
+  project.manufacturing.minimumWebMm = 2;
+  project.manufacturing.minimumOpeningMm = 2;
+  project.manufacturing.profile.limits.minimumWebMm = 2;
+  project.manufacturing.profile.limits.minimumOpeningMm = 2;
+  project.manufacturing.profile.limits.maximumUnsupportedSpanMm = 25;
+  project.raster = { sourceMask: encodeMask(mask), baseMask: encodeMask(mask) };
+  project.editor.slatHighlights = { version: 1, coordinateSpace: 'normalized-source', angleDeg: 90, regions: [],
+    pattern: { origin: [162 / 160, 0], pitch: 12 / 160, count: 14,
+      minimumWeb: 2 / 160, minimumOpening: 2 / 160 } };
+  Object.assign(project.editor.controls, { cutStyle: 'lamele', 'panel-width': '160', 'panel-height': '120',
+    'frame-width': '6', anchorEdge: ['top', 'right', 'bottom', 'left'], 'style-pitch': '12', 'style-slat-angle': '90',
+    'min-web': '2', 'min-opening': '2', 'bridge-width': '3', 'max-cantilever': '25',
+    'export-simplify': false, 'stabilize-slats': true, 'stabilizer-version': '2' });
+  const fixture = await openEditor({ projectText: JSON.stringify(project) });
+  const { page } = fixture;
+  try {
+    await page.getByRole('tab', { name: /Support/ }).click();
+    assert.match(await page.locator('#slat-span-status').textContent(), /Run smart supports or all checks/);
+    await page.getByRole('tab', { name: /Validate/ }).click();
+    await page.locator('#btn-validate').click();
+    await page.waitForFunction(() => document.querySelector('#slat-span-status').dataset.state === 'warning', null, { timeout: 10_000 }).catch(async (error) => {
+      throw new Error(`Span status: ${await page.locator('#slat-span-status').textContent()}\nStyle status: ${await page.locator('#style-status').textContent()}\nNotices: ${(await page.locator('.toast').allTextContents()).join(' | ')}`, { cause: error });
+    });
+    assert.equal(await page.locator('#filter-count-error').textContent(), '0', 'all slats already meet the frame');
+    assert.match(await page.locator('#health-summary').textContent(), /Slat supports required/);
+    assert.equal(await page.locator('#btn-export-svg').isDisabled(), true);
+    await page.getByRole('tab', { name: /Support/ }).click();
+    await page.locator('#btn-auto-bridge').click();
+    await page.locator('#btn-accept-support-proposal').waitFor({ timeout: 15_000 });
+    assert.match(await page.locator('#slat-span-status').textContent(), /Proposed: .*Span target met/);
+    assert.ok(Number(await page.locator('#support-proposal-count').textContent()) > 10);
+    assert.equal(await page.locator('#btn-export-svg').isDisabled(), true, 'a proposal does not alter the cutting geometry');
+    await page.locator('#btn-accept-support-proposal').click();
+    assert.match(await page.locator('#slat-span-status').textContent(), /Span target met/);
+    assert.equal(await page.locator('#btn-export-svg').isDisabled(), true, 'acceptance still requires geometry validation');
+    await page.getByRole('tab', { name: /Validate/ }).click();
+    await page.locator('#btn-validate').click();
+    await page.waitForFunction(() => !document.querySelector('#btn-export-svg').disabled);
+    assert.equal(await page.locator('#slat-span-status').getAttribute('data-state'), 'ok');
+    await page.getByRole('tab', { name: /Export/ }).click();
+    const download = page.waitForEvent('download');
+    await page.locator('#btn-export-svg').click();
+    assert.match((await download).suggestedFilename(), /\.svg$/);
+  } finally {
+    await fixture.close();
+  }
+});
+
 for (const minimum of [3, 2]) {
 test(`Slats generation enforces the configured ${minimum} mm profile before validation and export`, async () => {
   const project = JSON.parse(syntheticProject());

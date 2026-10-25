@@ -1549,6 +1549,19 @@ svg {
   line-height: 1.45;
 }
 
+#slat-span-status[data-state="ok"],
+#slat-span-status[data-state="warning"] {
+  border-left: 3px solid var(--teal);
+  padding: 8px 10px;
+  color: var(--ink-soft);
+  background: var(--teal-soft);
+}
+
+#slat-span-status[data-state="warning"] {
+  border-left-color: var(--warning);
+  background: var(--warning-soft);
+}
+
 .geometry-contract,
 .cam-contract-note {
   border: 1px solid color-mix(in srgb, var(--teal) 34%, var(--line));

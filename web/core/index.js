@@ -52,7 +52,7 @@ export {
   planSmallOpeningRepairs,
   setSmallOpeningRepairAction,
 } from "./repairs.js";
-export { suggestBridges, suggestKerfAwareBridges, suggestSlatStabilizers } from "./suggestions.js";
+export { suggestBridges, suggestKerfAwareBridges, suggestSlatStabilizers, analyzeSlatSpanCoverage } from "./suggestions.js";
 export { dilateMaskPhysical, erodeMaskPhysical } from "./morphology.js";
 export {
   FINISHED_BOUNDARY_CAM,

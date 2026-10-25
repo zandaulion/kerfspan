@@ -290,6 +290,7 @@ const state = {
   supportProposal: null,
   automaticSupportsStale: false,
   slatStabilizersReviewedRevision: null,
+  slatSpanCheck: null,
   selectedBridge: null,
   hoveredBridge: null,
   candidates: [],
@@ -1993,6 +1994,7 @@ function invalidateValidation({ clearAnalysis = false } = {}) {
   state.exportTimestamp = null;
   state.validation = null;
   state.highlightedIssue = null;
+  state.slatSpanCheck = null;
   state.highlightedIssueLocation = 0;
   state.repairPlan = null;
   state.repairPreviewBaseMask = null;
@@ -2258,7 +2260,12 @@ async function runValidation() {
   const result = await validateCurrentGeometry();
   if (!result) return;
   const { blockingLocations, advisoryLocations } = result;
-  toast(state.validation.valid
+  const coverage = currentSlatSpanCoverage();
+  toast(state.validation.valid && coverage && !coverage.complete
+    ? coverage.verified
+      ? `Geometry checks passed, but ${coverage.unresolvedSpans.length} slat spans exceed the selected target. Recalculate smart supports.`
+      : 'Geometry checks passed, but slat span coverage could not be verified. Re-render Slats and recalculate supports.'
+    : state.validation.valid
     ? advisoryLocations > 0
       ? `No blocking geometry issues found; review ${advisoryLocations} advisory ${advisoryLocations === 1 ? 'location' : 'locations'} before CAM review.`
       : 'No blocking geometry issues or advisories found. Ready for CAM review.'
@@ -2280,6 +2287,7 @@ function currentValidationOptions() {
     // Validation keeps only those still cut exactly in the mask it checks.
     exactCircleHoles: availableVectorDotHoles(),
     vectorOptions: slatValidationVectorOptions(),
+    slatSupport: slatSupportOptions(),
   };
 }
 
@@ -2312,6 +2320,8 @@ async function validateCurrentGeometry({ reviewAnchor = null, focusReview = fals
   state.validationPending = false;
   state.validated = state.validation.valid;
   state.validatedRevision = state.revision;
+  state.slatSpanCheck = validation.slatSpanCoverage
+    ? { revision: state.revision, coverage: validation.slatSpanCoverage } : null;
   state.exportTimestamp = state.validation.valid ? new Date() : null;
   state.lastValidatedAt = new Date().toISOString();
   invalidateVectorPreview();
@@ -2400,6 +2410,10 @@ function renderIssues(issues) {
       if (text) text.innerHTML = `<strong>${errors} blocking ${errors === 1 ? 'issue' : 'locations'}</strong><small>${
         fallingPiece ? 'One or more pieces could separate from the panel.' : 'Geometry must be repaired before export.'
       }</small>`;
+    } else if (currentSlatSpanCoverage()?.complete === false) {
+      health.dataset.state = 'warning';
+      if (ring) ring.textContent = '!';
+      if (text) text.innerHTML = '<strong>Slat supports required</strong><small>Geometry is connected, but the selected slat span target is not met. Recalculate smart supports.</small>';
     } else if (warnings > 0) {
       health.dataset.state = 'warning';
       if (ring) ring.textContent = String(warnings);
@@ -3384,7 +3398,7 @@ function requestVectorPreview() {
     exactCircleHoles: availableVectorDotHoles(),
     options,
     validationOptions: currentValidationOptions(),
-    baselineValidation: baseline ? { valid: baseline.valid, issues: baseline.issues } : null,
+    baselineValidation: baseline ? { valid: baseline.valid, issues: baseline.issues, slatSpanCoverage: baseline.slatSpanCoverage } : null,
   })).then(({ value: result }) => {
     if (vectorPreview !== entry || key !== vectorPreviewKey()) return null;
     entry.prepared = baseline
@@ -4220,6 +4234,7 @@ function applyPanelSizePreset(value) {
 }
 
 function updateExportReadiness() {
+  renderSlatSpanCoverage();
   const card = el('export-readiness');
   const hasGeometry = Boolean(state.designMask);
   const geometryValidated = currentGeometryIsValidated();
@@ -4288,6 +4303,10 @@ function slatStabilizationExportBlocker() {
   if (state.automaticSupportsStale) {
     return 'The applied smart supports are stale. Recalculate them in Support, review and accept the new proposal, then run all checks again.';
   }
+  const coverage = currentSlatSpanCoverage();
+  if (!coverage) return 'Run all checks to measure each slat’s unsupported span before cutting export.';
+  if (!coverage.verified) return 'Slat span coverage could not be verified. Re-render Slats and recalculate smart supports.';
+  if (!coverage.complete) return `${coverage.unresolvedSpans.length} slat spans exceed the configured target. Recalculate smart supports and run all checks again.`;
   if (enabledSlatStabilizerCount() > 0 || state.slatStabilizersReviewedRevision === state.revision) {
     return null;
   }
@@ -7341,7 +7360,44 @@ function supportPlanSignature() {
     stabilizeSlats: el('stabilize-slats')?.checked === true,
     maximumUnsupportedSpanMm: toMm(numberField('max-cantilever', 250)),
     organic: numberField('stabilizer-organic', 75),
+    cutStyle: selectedCutStyle(),
+    slatAngleDeg: numberField('style-slat-angle', -55) + artworkTransform().rotationDeg,
+    slatPitchMm: availableSlatHighlights()?.pattern?.pitchMm ?? toMm(numberField('style-pitch', 38)) * placedStyleScale(),
   });
+}
+
+function slatSupportOptions() {
+  if (selectedCutStyle() !== 'lamele' || el('stabilize-slats')?.checked === false) return null;
+  const guide = availableSlatHighlights();
+  return { sheet: sheet(), anchorMask: state.frameMask,
+    widthMm: toMm(numberField('bridge-width', 6)), minimumWebMm: toMm(numberField('min-web', 3)),
+    barAngleDeg: guide?.angleDeg ?? numberField('style-slat-angle', -55) + artworkTransform().rotationDeg,
+    slatPitchMm: guide?.pattern?.pitchMm ?? toMm(numberField('style-pitch', 38)) * placedStyleScale(),
+    slatPattern: guide?.pattern,
+    maximumUnsupportedSpanMm: toMm(numberField('max-cantilever', 250)) };
+}
+
+function currentSlatSpanCoverage() {
+  const check = state.slatSpanCheck;
+  return check?.revision === state.revision &&
+    Math.abs(check.coverage.targetSpanMm - toMm(numberField('max-cantilever', 250))) < 1e-9
+    ? check.coverage : null;
+}
+
+function renderSlatSpanCoverage() {
+  const status = el('slat-span-status');
+  if (!status) return;
+  status.hidden = selectedCutStyle() !== 'lamele' || el('stabilize-slats')?.checked === false;
+  const proposal = state.supportProposal?.slatSpanCoverage;
+  const coverage = proposal ?? currentSlatSpanCoverage();
+  status.dataset.state = !coverage ? 'pending' : coverage.verified && coverage.complete ? 'ok' : 'warning';
+  const format = (mm) => `${roundUnit(fromMm(mm))} ${state.unit}`;
+  status.textContent = !coverage
+    ? 'Run smart supports or all checks to measure each slat’s unsupported span.'
+    : !coverage.verified
+      ? 'Slat span coverage could not be verified. Re-render Slats and recalculate supports.'
+      : `${proposal ? 'Proposed: ' : ''}${coverage.slatCount} slats checked · longest sampled span ${format(coverage.maximumSpanMm)} · target ${format(coverage.targetSpanMm)}.${
+        coverage.complete ? ' Span target met.' : ` ${coverage.unresolvedSpans.length} spans still exceed the target.`}`;
 }
 
 function renderSupportProposal() {
@@ -7461,10 +7517,12 @@ function smartBridgeStrategy({ sampleImage = true } = {}) {
   // A tie across parallel retained bars is their normal. It reads as one of
   // the pattern's own rungs, like the supplied diagonal-slat reference.
   if (style === 'lamele') {
-    const barAngleDeg = numberField('style-slat-angle', -55) + artworkTransform().rotationDeg;
+    const guide = availableSlatHighlights();
+    const barAngleDeg = guide?.angleDeg ?? numberField('style-slat-angle', -55) + artworkTransform().rotationDeg;
     strategy.preferredAngleDeg = barAngleDeg + 90;
     strategy.barAngleDeg = barAngleDeg;
-    strategy.slatPitchMm = toMm(numberField('style-pitch', 38)) * placedStyleScale();
+    strategy.slatPitchMm = guide?.pattern?.pitchMm ?? toMm(numberField('style-pitch', 38)) * placedStyleScale();
+    strategy.slatPattern = guide?.pattern;
     strategy.organicVariation = numberField('stabilizer-organic', 75) / 100;
     if (el('stabilize-slats')?.checked !== false) {
       strategy.maximumUnsupportedSpanMm = toMm(numberField('max-cantilever', 250));
@@ -7565,6 +7623,7 @@ async function autoBridge() {
       return;
     }
     const { plan, supportSimulation } = supportResult;
+    const spanCoverage = plan.slatSpanCoverage;
     const usedImageFallback = guidanceUnavailable || supportResult.usedImageFallback;
     const suggested = plan.bridges;
     const finishedConnected = supportSimulation.postKerf.componentCount === 1;
@@ -7582,24 +7641,30 @@ async function autoBridge() {
     const fallbackNotice = usedImageFallback
       ? ' Image guidance was unavailable, so structural placement was used.'
       : '';
+    const spanNotice = !spanCoverage ? '' : !spanCoverage.verified
+      ? ' Slat span coverage could not be verified.'
+      : ` ${spanCoverage.slatCount} slats checked; longest sampled span ${roundUnit(fromMm(spanCoverage.maximumSpanMm))} ${state.unit} against the ${roundUnit(fromMm(spanCoverage.targetSpanMm))} ${state.unit} target.${
+        spanCoverage.complete ? ' Span target met.' : ` ${spanCoverage.unresolvedSpans.length} spans still exceed the target.`}`;
     const resultMessage = suggested.length
       ? `Would add ${additions}${redundantCount ? ` (${redundantCount} redundant)` : ''}${fallbackCount ? ` · ${fallbackCount} shortest-path fallback` : ''}.${repairSummary}${finishedConnected ? ' The connectivity check finds one finished piece.' : ' Some finished geometry would still be separate.'}`
       : finishedConnected
         ? 'Everything is already one connected finished piece.'
         : 'No automatic support plan passed the connectivity check; reduce detail or add a manual support.';
-    if (selectedCutStyle() === 'lamele' && el('stabilize-slats')?.checked !== false) {
+    if (spanCoverage?.complete) {
       state.slatStabilizersReviewedRevision = state.revision;
     }
     if (!suggested.length) {
       clearSupportProposal({ preserveSlatReview: true });
+      state.slatSpanCheck = spanCoverage ? { revision: state.revision, coverage: spanCoverage } : null;
       updateExportReadiness();
-      toast(`${resultMessage}${fallbackNotice}`);
+      toast(`${resultMessage}${fallbackNotice}${spanNotice}`);
       return;
     }
     const reasons = [];
     if (fallbackCount) reasons.push(`${fallbackCount} required shortest-path ${fallbackCount === 1 ? 'fallback is' : 'fallbacks are'} shown in orange`);
     if (usedImageFallback) reasons.push('image guidance was unavailable, so structural placement was used');
     if (!finishedConnected) reasons.push('the proposal does not yet connect every finished piece');
+    if (spanCoverage && !spanCoverage.complete) reasons.push('the requested slat span target is not yet verified for every slat');
     if (!reasons.length) reasons.push('all proposed supports passed the requested feature and connectivity planning pass');
     state.supportProposal = {
       bridges: suggested,
@@ -7610,7 +7675,8 @@ async function autoBridge() {
       redundantCount,
       stabilizerCount,
       finishedConnected,
-      summary: `${resultMessage}${fallbackNotice}`,
+      slatSpanCoverage: spanCoverage,
+      summary: `${resultMessage}${fallbackNotice}${spanNotice}`,
       reason: `${reasons.join('; ')}. Existing supports remain unchanged until you accept.`,
     };
     selectBridge(null);
@@ -7642,6 +7708,7 @@ async function acceptSupportProposal() {
   const manual = state.bridges.filter((bridge) => bridge.source !== 'automatic');
   const count = proposal.bridges.length;
   const finishedConnected = proposal.finishedConnected;
+  const spanCoverage = proposal.slatSpanCoverage;
   state.bridges = [...manual, ...proposal.bridges];
   state.supportProposal = null;
   state.automaticSupportsStale = false;
@@ -7650,6 +7717,7 @@ async function acceptSupportProposal() {
   // source when replacing supports; refresh still invalidates validation.
   refresh({ immediate: true, rebuildSourceMask: false, preserveManufacturingRepairs: true });
   state.slatStabilizersReviewedRevision = state.revision;
+  state.slatSpanCheck = spanCoverage ? { revision: state.revision, coverage: spanCoverage } : null;
   updateExportReadiness();
   pushHistory();
   toast(`Applied ${count} smart ${count === 1 ? 'support' : 'supports'} as one undoable action.${finishedConnected ? ' The finished geometry is connected.' : ' Validate to review the remaining separation.'}`);
@@ -8051,15 +8119,18 @@ function finalizePreparedVectorGeometry(result, mask, baselineValidation, option
   let { prepared } = result;
   const changesRasterResult = result.changesRasterResult === true;
   let postFitValidation = changesRasterResult ? result.postFitValidation : baselineValidation;
+  const spanRegressed = baselineValidation.slatSpanCoverage?.complete && postFitValidation?.slatSpanCoverage?.complete === false;
   const regressed = changesRasterResult &&
-    vectorManufacturingValidationRegressed(baselineValidation, postFitValidation);
+    (vectorManufacturingValidationRegressed(baselineValidation, postFitValidation) || spanRegressed);
   if (regressed) {
     const attempted = prepared.report;
     const highlights = attempted.mode === 'slat-highlights';
     const blockerCount = countValidationLocations(postFitValidation, 'error');
     const warningCount = countValidationLocations(postFitValidation, 'warning');
     const currentWarningCount = countValidationLocations(baselineValidation, 'warning');
-    const reason = blockerCount > 0
+    const reason = spanRegressed
+      ? 'The fitted paths would leave slat spans above the configured target.'
+      : blockerCount > 0
       ? `The rasterized vector result introduced ${blockerCount} blocking ${blockerCount === 1 ? 'location' : 'locations'}.`
       : `The rasterized vector result increased advisory locations from ${currentWarningCount} to ${warningCount}.`;
     prepared = {
@@ -8124,6 +8195,10 @@ async function exportGeometry(kind) {
     if (vectorExport && !preparedGeometry) return;
     if (vectorExport && preparedGeometry.postFitValidation?.valid !== true) {
       toast('The prepared cutting paths do not pass the geometry checks. Run all checks before exporting.');
+      return;
+    }
+    if (vectorExport && preparedGeometry.postFitValidation?.slatSpanCoverage?.complete === false) {
+      toast('The prepared cutting paths do not meet the slat span target. Recalculate smart supports and run all checks.');
       return;
     }
     let blob;

@@ -6,7 +6,7 @@ import {
   measureRepairEffects,
   planManufacturingRepairs,
 } from "./repairs.js";
-import { suggestKerfAwareBridges } from "./suggestions.js";
+import { suggestKerfAwareBridges, analyzeSlatSpanCoverage } from "./suggestions.js";
 import { validateDesign } from "./validation.js";
 import { prepareVectorGeometry, vectorManufacturingValidationRegressed } from "./vector-geometry.js";
 import { materializeBridgeStrategy } from "./feature-guidance.js";
@@ -23,6 +23,13 @@ function finishedPreview(mask, options) {
   return lossMm > 0
     ? erodeMaskPhysical(mask, lossMm / 2, options.sheet)
     : { ...mask, data: Uint8Array.from(mask.data) };
+}
+
+function withSlatSpanCoverage(validation, mask, options) {
+  if (!options?.slatSupport) return validation;
+  const finished = kerfErosionMm(options.kerfMm, options.geometryInterpretation) > 0
+    ? { ...mask, data: Uint8Array.from(validation.postKerf.labels, (label) => label > 0 ? 1 : 0) } : mask;
+  return { ...validation, slatSpanCoverage: analyzeSlatSpanCoverage(finished, { ...options.slatSupport, sheet: options.sheet }) };
 }
 
 function planSupports(payload, report) {
@@ -79,21 +86,22 @@ export function executeGeometryJob(type, payload, report = () => {}) {
     let postFitValidation = null;
     if (changesRasterResult) {
       report("checking", "Rasterizing the actual vector output and rechecking manufacturing constraints…");
-      postFitValidation = validateDesign(prepared.rasterMask, payload.validationOptions);
+      postFitValidation = withSlatSpanCoverage(validateDesign(prepared.rasterMask, payload.validationOptions),
+        prepared.rasterMask, payload.validationOptions);
     }
     // A Slats baseline may already describe fitted paths. If a later fit is
     // rejected, independently check the raw fallback before releasing it.
     const fallbackValidation = prepared.report.mode === 'slat-highlights' && changesRasterResult &&
-      payload.baselineValidation && vectorManufacturingValidationRegressed(payload.baselineValidation, postFitValidation)
-      ? validateDesign(payload.mask, payload.validationOptions) : null;
+      payload.baselineValidation && (vectorManufacturingValidationRegressed(payload.baselineValidation, postFitValidation) ||
+        (payload.baselineValidation.slatSpanCoverage?.complete && postFitValidation.slatSpanCoverage?.complete === false))
+      ? withSlatSpanCoverage(validateDesign(payload.mask, payload.validationOptions), payload.mask, payload.validationOptions) : null;
     return { prepared, changesRasterResult, postFitValidation, fallbackValidation };
   }
   if (type === "validate") {
     report("checking", "Checking connectivity, openings, and finished metal widths…");
     const checked = validateManufacturingGeometry(payload.mask, payload.options, report);
-    return checked.prepared
-      ? { ...checked.validation, preparedGeometry: checked.prepared }
-      : checked.validation;
+    const validation = withSlatSpanCoverage(checked.validation, checked.mask, payload.options);
+    return checked.prepared ? { ...validation, preparedGeometry: checked.prepared } : validation;
   }
   if (type === "repair") {
     report("planning", "Testing local corrections against the complete blocker set…");

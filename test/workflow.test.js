@@ -337,7 +337,7 @@ test('exports disclose raster precision and retain an auditable release manifest
   assert.match(editor, /createReleaseManifest\(\{[\s\S]*?validationModelVersion: GEOMETRY_VALIDATION_MODEL_VERSION/);
   assert.match(editor, /saveArtifact\(state\.projectId, \{[\s\S]*?releaseManifest/);
   assert.match(editor, /vectorPreviewJobs\.run\(baseline \? 'vector-prepare' : 'vector-preview',[\s\S]*?exactCircleHoles: availableVectorDotHoles\(\)/);
-  assert.match(geometryJobsCore, /prepareVectorGeometry[\s\S]*?postFitValidation = validateDesign\(prepared\.rasterMask/);
+  assert.match(geometryJobsCore, /prepareVectorGeometry[\s\S]*?postFitValidation = withSlatSpanCoverage\(validateDesign\(prepared\.rasterMask/);
   assert.match(editor, /!Object\.hasOwn\(controls, 'export-simplify'\)[\s\S]*?migratedControls\['export-simplify'\] = false/);
   assert.match(editor, /vectorManufacturingValidationRegressed\(baselineValidation, postFitValidation\)/);
   assert.match(editor, /contours: prepared\.exactRasterContours,[\s\S]*?matchedCircles: \[\]/);
@@ -591,7 +591,7 @@ test('slats add a configurable staggered structural stabilization pass', () => {
   assert.match(html, /id="max-cantilever"[^>]*value="250"/);
   assert.match(html, /id="stabilizer-organic"[^>]*value="75"/);
   assert.doesNotMatch(html, /id="max-cantilever"[^>]*disabled/);
-  assert.match(editor, /strategy\.slatPitchMm = toMm\(numberField\('style-pitch', 38\)\) \* placedStyleScale\(\)/);
+  assert.match(editor, /strategy\.slatPitchMm = guide\?\.pattern\?\.pitchMm \?\? toMm\(numberField\('style-pitch', 38\)\) \* placedStyleScale\(\)/);
   assert.match(editor, /strategy\.maximumUnsupportedSpanMm = toMm\(numberField\('max-cantilever', 250\)\)/);
   assert.match(editor, /strategy\.organicVariation = numberField\('stabilizer-organic', 75\) \/ 100/);
   assert.match(editor, /bridge\.stabilizer/);

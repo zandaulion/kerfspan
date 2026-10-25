@@ -4,8 +4,9 @@ import test from 'node:test';
 import { FINISHED_BOUNDARY_CAM } from '../../web/core/geometry-contract.js';
 import { executeGeometryJob } from '../../web/core/geometry-jobs.js';
 import { prepareVectorGeometry } from '../../web/core/vector-geometry.js';
+import { analyzeSlatSpanCoverage } from '../../web/core/suggestions.js';
 import { countValidationLocations, validateDesign } from '../../web/core/validation.js';
-import { maskFromAscii, mixedSlatFixture } from './fixtures.js';
+import { diagonalSlatSpanFixture, maskFromAscii, mixedSlatFixture } from './fixtures.js';
 
 const validationOptions = {
   sheet: { widthMm: 5, heightMm: 5 },
@@ -111,6 +112,35 @@ test('background support planning returns a proposal and finished-connectivity c
   assert.equal(result.plan.bridges.length, 1);
   assert.equal(result.supportSimulation.postKerf.componentCount, 1);
   assert.doesNotThrow(() => structuredClone(result));
+});
+
+test('background validation measures Slats coverage independently of finished connectivity', () => {
+  const { mask, config } = diagonalSlatSpanFixture();
+  const options = { ...validationOptions, sheet: config.sheet, minimumWebMm: 0, minimumOpeningMm: 0 };
+  const unchecked = executeGeometryJob('validate', { mask, options });
+  assert.equal(unchecked.valid, true);
+  assert.equal(unchecked.slatSpanCoverage, undefined, 'other styles and disabled stabilization do not request span checks');
+  const checked = executeGeometryJob('validate', { mask, options: { ...options, slatSupport: config } });
+  assert.equal(checked.valid, true, 'the geometry remains one finished piece');
+  assert.equal(checked.postKerf.componentCount, 1);
+  assert.equal(checked.slatSpanCoverage.complete, false);
+  assert.ok(checked.slatSpanCoverage.maximumSpanMm > 600);
+  assert.doesNotThrow(() => structuredClone(checked));
+});
+
+test('vector export preparation remeasures Slats spans on the actual fitted paths', () => {
+  const { mask, sheet, placed } = mixedSlatFixture();
+  const slatSupport = { barAngleDeg: -55, slatPitchMm: 25, widthMm: 4, minimumWebMm: 2,
+    slatPattern: { origin: { x: 96, y: 72 }, count: 1 }, maximumUnsupportedSpanMm: 50 };
+  const result = executeGeometryJob('vector-prepare', { mask, sheet,
+    options: { simplify: false, slatHighlights: placed },
+    validationOptions: { ...validationOptions, sheet, minimumWebMm: 2, minimumOpeningMm: 2, slatSupport },
+  });
+  assert.equal(result.changesRasterResult, true);
+  const expected = analyzeSlatSpanCoverage(result.prepared.rasterMask, { ...slatSupport, sheet });
+  assert.deepEqual(result.postFitValidation.slatSpanCoverage, expected);
+  assert.equal(expected.complete, false);
+  assert.ok(expected.maximumSpanMm > slatSupport.maximumUnsupportedSpanMm);
 });
 
 test('repair evaluation keeps its candidate and measurements cloneable', () => {

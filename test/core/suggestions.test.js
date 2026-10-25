@@ -5,6 +5,7 @@ import {
   FINISHED_BOUNDARY_CAM,
   LEGACY_UNCOMPENSATED_CENTERLINE,
   analyzeConnectivity,
+  analyzeSlatSpanCoverage,
   applyCapsuleBridges,
   createMask,
   erodeMaskPhysical,
@@ -12,7 +13,91 @@ import {
   suggestKerfAwareBridges,
   suggestSlatStabilizers,
 } from "../../web/core/index.js";
-import { maskFromAscii, narrowBridgeFixture } from "./fixtures.js";
+import { diagonalSlatSpanFixture, maskFromAscii, narrowBridgeFixture } from "./fixtures.js";
+
+for (const angleDeg of [-55, 35]) {
+test(`diagonal Slats at ${angleDeg} degrees brace every long span despite raster steps and letterboxing`, () => {
+  const { mask, config, along, across, segments } = diagonalSlatSpanFixture({ angleDeg, varyingWidth: true });
+  const initial = analyzeSlatSpanCoverage(mask, config);
+  assert.equal(analyzeConnectivity(mask).componentCount, 1, 'connectivity alone must not imply adequate bracing');
+  assert.equal(initial.verified, true);
+  assert.equal(initial.complete, false);
+  assert.ok(initial.maximumSpanMm > 600);
+  assert.ok(initial.unresolvedSpans.length > 30);
+  const plan = suggestKerfAwareBridges(mask, { ...config,
+    strategy: { mode: 'smart', kind: 'lamele', level: 2, ...config,
+      // Deliberately make some otherwise useful stations visually expensive.
+      detailAt: ({ y }) => y > 270 && y < 450 ? 1 : 0,
+      featureAt: angleDeg === 35 ? ({ y }) => ({ lightness: y > 270 && y < 450 ? 1 : 0,
+        strength: 1, tangentAngleDeg: angleDeg + 90, detail: 0, portraitRisk: 0 }) : null,
+    } });
+  assert.equal(plan.complete, true);
+  assert.equal(plan.finalComponentCount, 1);
+  assert.equal(plan.slatSpanCoverage.complete, true);
+  assert.ok(plan.bridges.length > 40, 'a few sparse ties cannot cover this sheet');
+  const project = (point, axis) => point.x * axis.x + point.y * axis.y;
+  for (const segment of segments) {
+    const attachments = plan.bridges.flatMap((bridge) => [bridge.start, bridge.end])
+      .filter((point) => Math.abs(project(point, across) - segment.acrossMm) < 4)
+      .map((point) => project(point, along));
+    const positions = [segment.minimumAlongMm, ...attachments, segment.maximumAlongMm].sort((a, b) => a - b);
+    for (let index = 1; index < positions.length; index += 1) {
+      assert.ok(positions[index] - positions[index - 1] <= config.maximumUnsupportedSpanMm + 1,
+        `analytic span at offset ${segment.acrossMm} must meet the target within a raster cell`);
+    }
+  }
+});
+}
+
+test('a bridge budget cannot report complete Slats coverage just because the finished piece is connected', () => {
+  const { mask, config } = diagonalSlatSpanFixture();
+  const plan = suggestKerfAwareBridges(mask, { ...config, maximumBridges: 3,
+    strategy: { mode: 'smart', kind: 'lamele', level: 2, ...config } });
+  assert.equal(plan.finalComponentCount, 1);
+  assert.equal(plan.bridges.length, 3);
+  assert.equal(plan.complete, false);
+  assert.equal(plan.capped, true);
+  assert.equal(plan.slatSpanCoverage.verified, true);
+  assert.ok(plan.slatSpanCoverage.unresolvedSpans.length > 0);
+});
+
+test('existing braces and inferred legacy Slats grids are included in measured span coverage', () => {
+  const { mask, config } = diagonalSlatSpanFixture();
+  const legacy = { ...config, slatPattern: undefined };
+  const braces = suggestSlatStabilizers(mask, legacy);
+  const braced = applyCapsuleBridges(mask, braces, config.sheet);
+  const coverage = analyzeSlatSpanCoverage(braced, config);
+  assert.equal(coverage.complete, true);
+  const newPlan = suggestKerfAwareBridges(braced, { ...config,
+    strategy: { mode: 'smart', kind: 'lamele', level: 2, ...config } });
+  assert.equal(newPlan.complete, true);
+  assert.equal(newPlan.slatSpanCoverage.complete, true);
+  assert.equal(newPlan.bridges.length, 0, 'existing ties must not be duplicated');
+});
+
+test('a shortened slat receives a local correction when regular rows leave its tip over target', () => {
+  const mask = createMask(41, 101);
+  const anchorMask = createMask(41, 101);
+  for (let x = 0; x < mask.width; x += 1) {
+    mask.data[x] = mask.data[100 * mask.width + x] = 1;
+    anchorMask.data[x] = anchorMask.data[100 * mask.width + x] = 1;
+    mask.data[50 * mask.width + x] = 1;
+  }
+  for (const x of [3, 11, 19, 27, 35]) {
+    for (let y = x === 19 ? 20 : 0; y <= (x === 19 ? 90 : 100); y += 1) mask.data[y * mask.width + x] = 1;
+  }
+  const config = { sheet: { widthMm: 41, heightMm: 101 }, anchorMask, widthMm: 6,
+    barAngleDeg: 90, slatPitchMm: 8, maximumUnsupportedSpanMm: 30, organicVariation: 0,
+    slatPattern: { origin: { x: 35.5, y: 0 }, count: 5 } };
+  const bridges = suggestSlatStabilizers(mask, config);
+  const local = bridges.filter((bridge) => bridge.spanCorrection);
+  assert.ok(local.length > 0);
+  assert.ok(local.flatMap((bridge) => [bridge.start, bridge.end])
+    .some((point) => point.x === 19.5 && point.y > 28 && point.y < 50), 'the extra tie belongs inside the shortened slat');
+  const covered = analyzeSlatSpanCoverage(applyCapsuleBridges(mask, bridges, config.sheet), config);
+  assert.equal(covered.complete, true);
+  assert.ok(covered.maximumSpanMm <= 30);
+});
 
 test("automatic suggestions deterministically bridge an island to supported material", () => {
   const mask = maskFromAscii([
@@ -414,13 +499,13 @@ test("connected slats receive staggered stabilizers at the requested span", () =
   for (let index = 1; index < supportedPositions.length; index += 1) {
     assert.ok(supportedPositions[index] - supportedPositions[index - 1] <= 6 + 1e-9);
   }
-  for (const station of stations) {
-    const endpoints = first
-      .filter((bridge) => bridge.stationMm === station)
-      .flatMap((bridge) => [bridge.start.x, bridge.end.x]);
-    for (const slatCenter of [1.5, 5.5, 9.5, 13.5, 17.5]) {
-      assert.ok(endpoints.some((x) => Math.abs(x - slatCenter) <= 1.1),
-        `slat at ${slatCenter} must be braced at station ${station}`);
+  for (const slatCenter of [1.5, 5.5, 9.5, 13.5, 17.5]) {
+    const positions = [1.5, 19.5, ...first.flatMap((bridge) => [bridge.start, bridge.end])
+      .filter((point) => Math.abs(point.x - slatCenter) <= 1.1).map((point) => point.y)]
+      .sort((a, b) => a - b);
+    for (let index = 1; index < positions.length; index += 1) {
+      assert.ok(positions[index] - positions[index - 1] <= 6 + 1e-9,
+        `slat at ${slatCenter} must respect its own target span`);
     }
   }
 });
