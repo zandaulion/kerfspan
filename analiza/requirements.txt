@@ -3,6 +3,6 @@
 fastapi==0.163.1
 uvicorn[standard]==0.54.0
 python-multipart==0.0.34
-numpy==2.5.5
+numpy==2.4.6
 opencv-contrib-python-headless==5.0.0.93
 mediapipe==1.2.3
