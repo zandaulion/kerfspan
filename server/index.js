@@ -616,7 +616,7 @@ export function createApp(options = {}) {
     res.sendFile(path.join(webDirectory, 'bust.html'));
   });
 
-  const versioned = versionedWeb(webDirectory);
+  const versioned = versionedWeb(webDirectory, { canonicalBase: auth.publicBaseUrl });
   app.use(versioned);
 
   // The shell, styles, icons and bootstrap are public so an unlinked device

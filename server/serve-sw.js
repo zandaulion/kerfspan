@@ -29,7 +29,15 @@ export function hashDirectory(directory) {
   return hash.digest('hex').slice(0, 12);
 }
 
-export function versionedWeb(webDirectory) {
+// The shell's relative canonical link resolves to whichever hostname served
+// it. With a public base, every alias (kerfloom.zandaulion.com) names the
+// canonical hostname instead, so search engines index one address.
+const RELATIVE_CANONICAL = '<link rel="canonical" href="/">';
+
+const escapeAttribute = (value) => value
+  .replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
+
+export function versionedWeb(webDirectory, { canonicalBase = '' } = {}) {
   const version = hashDirectory(webDirectory);
   const read = (file) => {
     const filePath = path.join(webDirectory, file);
@@ -37,7 +45,13 @@ export function versionedWeb(webDirectory) {
     return fs.readFileSync(filePath, 'utf8').replaceAll('__BUILD_VERSION__', version);
   };
   const worker = read('sw.js');
-  const shell = read('index.html');
+  let shell = read('index.html');
+  if (shell !== null && canonicalBase) {
+    shell = shell.replace(
+      RELATIVE_CANONICAL,
+      `<link rel="canonical" href="${escapeAttribute(canonicalBase)}/">`
+    );
+  }
 
   const middleware = (req, res, next) => {
     if (req.path === '/sw.js' && worker !== null) {
