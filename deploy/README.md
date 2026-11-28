@@ -14,7 +14,8 @@ their original `stencil-cnc` names so existing installations upgrade in place.
 The maintained deployment uses `https://kerfspan.com` as `PUBLIC_BASE_URL` and
 retains `kerfloom.zandaulion.com` as a second Tunnel ingress to the same Caddy
 listener. Keep the canonical hostname in `PUBLIC_BASE_URL` so newly generated
-admin invitations use it. Additional aliases do not share browser cookies or
+admin invitations use it. The app shell also names it as its canonical address, so search
+engines index `kerfspan.com` rather than the alias. Additional aliases do not share browser cookies or
 offline storage; each hostname must be linked as a device independently.
 
 ## First installation
